@@ -25,7 +25,13 @@ from common import (
 from schema import DEFAULT_LIMB, DEFAULT_SURFACE, effector_id, technique_family
 
 
-PROMPT = """You are proposing Muay Thai temporal annotations for human review.
+SYSTEM_PROMPT = """You are a conservative combat-sports video annotator.
+Describe only actions supported by the supplied frames. Do not copy a common action pattern, assume that a
+motion proposal is correct, or force an event when the actor is only moving, holding guard, or being attacked.
+Return machine-readable JSON only and follow the user's taxonomy exactly."""
+
+
+PROMPT = """Propose Muay Thai temporal annotations for human review.
 The ordered composite frames cover {window_start:.3f} to {window_end:.3f} seconds at {fps:.1f} FPS.
 Each frame shows the full scene above, acting fighter {actor_id} below-left, and the opponent below-right.
 Find ZERO OR MORE committed actions by fighter {actor_id}. Include combinations as separate events.
@@ -33,21 +39,30 @@ Include discrete attacks, defenses, clinch changes, and balance events represent
 do not label ordinary guard holding, circling, feints, or stance adjustment as a committed action.
 Use the fighter's anatomical left/right, never screen-left/screen-right. Use unknown when hidden.
 Allowed techniques: {techniques}.
-Return exactly one JSON object and no prose:
-{{"contains_action":true,"window_summary":"Actor throws one visible lead-hand punch.","events":[{{"start_offset_sec":0.2,"peak_offset_sec":0.45,"end_offset_sec":0.75,
-"technique":"jab","technique_candidates":[{{"technique":"jab","confidence":0.7}}],
-"anatomical_side":"left","effector_limb":"hand","stance_at_start":"orthodox",
-"stance_role":"lead","target_zone":"head","outcome":"attempted","contact_surface":"fist",
-"visibility":"visible","confidence":0.7,"uncertainty_flags":[],
-"classification_reason":"Lead hand extends toward the opponent's head and retracts.",
-"boundary_reason":"Starts at extension onset, peaks at maximum reach, ends after retraction.",
-"visual_evidence":["lead wrist advances toward opponent head","elbow extends then flexes"]}}],
-"no_action_confidence":0.0,"no_action_reason":""}}
+Use these exact categorical values:
+- anatomical_side: {anatomical_sides}
+- effector_limb: {effector_limbs}
+- stance_at_start: {stance_classes}
+- stance_role: {stance_roles}
+- target_zone: {target_zones}
+- outcome: {outcomes}
+- contact_surface: {contact_surfaces}
+- visibility: {visibility_levels}
+
+Return exactly one JSON object with these top-level keys: contains_action (boolean), window_summary (string),
+events (array), no_action_confidence (number 0..1), and no_action_reason (string). Do not use Markdown.
+Every event object must contain start_offset_sec, peak_offset_sec, end_offset_sec, technique,
+technique_candidates (one to three objects containing technique and confidence), anatomical_side,
+effector_limb, stance_at_start, stance_role, target_zone, outcome, contact_surface, visibility, confidence,
+uncertainty_flags (array), classification_reason, boundary_reason, and visual_evidence (array).
 Offsets are relative to the start of this window, in seconds. Boundaries must be ordered and inside the window.
 If no committed action occurs, return contains_action=false, events=[], a confidence from 0 to 1,
 and a concise no_action_reason describing the observable normal movement. Never omit the window assessment.
 Reasons must cite short observable visual evidence, not hidden reasoning or speculation.
-Do not invent contact or anatomical side. Predictions are proposals, not verified truth."""
+Do not reuse fixed offsets or a generic jab/kick pattern. Infer each label and boundary from these frames.
+If the subtype is genuinely unclear but the action family is visible, choose the matching other_punch,
+other_kick, other_knee, other_elbow, or other_defense class. Do not invent contact or anatomical side.
+Predictions are proposals, not verified truth."""
 
 TECHNIQUE_ALIASES = {
     "roundhouse": "roundhouse_kick",
@@ -464,10 +479,15 @@ def build_scan_tasks(
                 continue
             peak = float(row.get("peak_sec", 0.0))
             margin = min(0.40, window_seconds * 0.15)
+            start = max(0.0, min(duration - min(window_seconds, duration), peak - window_seconds / 2))
+            end = min(duration, start + window_seconds)
             existing = next(
                 (
                     task for task in candidate_tasks[actor]
-                    if float(task["start_sec"]) + margin <= peak <= float(task["end_sec"]) - margin
+                    if (
+                        abs(float(task["start_sec"]) - start) <= 1e-6
+                        and abs(float(task["end_sec"]) - end) <= 1e-6
+                    ) or float(task["start_sec"]) + margin <= peak <= float(task["end_sec"]) - margin
                 ),
                 None,
             )
@@ -478,8 +498,6 @@ def build_scan_tasks(
                 ):
                     existing["source"] = row
                 continue
-            start = max(0.0, min(duration - min(window_seconds, duration), peak - window_seconds / 2))
-            end = min(duration, start + window_seconds)
             covered[actor].append((start, end))
             task = {
                 "task_id": "", "kind": "candidate", "actor_id": actor,
@@ -506,6 +524,14 @@ def build_scan_tasks(
                     break
                 center += hop_seconds
     return sorted(tasks, key=lambda item: (float(item["start_sec"]), int(item["actor_id"]), item["kind"]))
+
+
+def sample_tasks_evenly(tasks: list[dict[str, Any]], count: int) -> list[dict[str, Any]]:
+    """Select deterministic timeline-spanning tasks for semantic pilot checks."""
+    if count <= 0 or count >= len(tasks):
+        return tasks
+    indices = np.linspace(0, len(tasks) - 1, num=count, dtype=np.int64)
+    return [tasks[int(index)] for index in sorted(set(indices.tolist()))]
 
 
 def _candidate_list(value: Any, technique: str, confidence: float, allowed: set[str]) -> list[dict[str, Any]]:
@@ -666,11 +692,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--hop-seconds", type=float, default=1.5)
     parser.add_argument("--fps", type=float, default=8.0)
     parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--sample-tasks", type=int, default=0, help="Evenly sample tasks across the timeline for a pilot")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--vision-mode", choices=("video", "frames"), default="video")
     parser.add_argument("--minimum-actor-crop-coverage", type=float, default=0.60)
     parser.add_argument("--debug-previews", type=int, default=12)
-    parser.add_argument("--max-new-tokens", type=int, default=1536)
+    parser.add_argument("--max-new-tokens", type=int, default=1024)
     parser.add_argument("--no-resume", action="store_true", help="Recompute successful per-window Qwen results")
     parser.add_argument("--overwrite", action="store_true")
     return parser.parse_args()
@@ -682,10 +709,13 @@ def _model_inputs(processor: Any, images: list[np.ndarray], prompt: str, vision_
         from PIL import Image
         from qwen_vl_utils import process_vision_info
 
-        messages = [{"role": "user", "content": [
+        messages = [
+            {"role": "system", "content": [{"type": "text", "text": SYSTEM_PROMPT}]},
+            {"role": "user", "content": [
             {"type": "video", "video": [Image.fromarray(image) for image in images], "sample_fps": sample_fps},
             {"type": "text", "text": prompt},
-        ]}]
+            ]},
+        ]
         text_prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
         image_inputs, video_inputs, video_kwargs = process_vision_info(
             messages,
@@ -709,10 +739,13 @@ def _model_inputs(processor: Any, images: list[np.ndarray], prompt: str, vision_
         )
         return inputs, "video"
 
-    messages = [{"role": "user", "content": [
-        *[{"type": "image", "image": image} for image in images],
-        {"type": "text", "text": prompt},
-    ]}]
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": SYSTEM_PROMPT}]},
+        {"role": "user", "content": [
+            *[{"type": "image", "image": image} for image in images],
+            {"type": "text", "text": prompt},
+        ]},
+    ]
     text_prompt = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
     return processor(text=[text_prompt], images=images, padding=True, return_tensors="pt"), "frames"
 
@@ -746,6 +779,8 @@ def main() -> int:
             rows, float(manifest["proxy_video"]["duration_sec"]), int(manifest.get("expected_fighters", 2)),
             args.window_seconds, args.hop_seconds, args.scan_mode,
         )
+        if args.sample_tasks:
+            tasks = sample_tasks_evenly(tasks, args.sample_tasks)
         if args.limit:
             tasks = tasks[: args.limit]
 
@@ -765,13 +800,15 @@ def main() -> int:
                 *model_contracts,
             ],
             {
-                "adapter": "qwen3_vl_actions_v2",
+                "adapter": "qwen3_vl_actions_v3",
                 "prompt": PROMPT,
+                "system_prompt": SYSTEM_PROMPT,
                 "model": str(model_path),
                 "fps": args.fps,
                 "minimum_actor_crop_coverage": args.minimum_actor_crop_coverage,
                 "vision_mode": args.vision_mode,
                 "max_new_tokens": args.max_new_tokens,
+                "sample_tasks": args.sample_tasks,
             },
         )
 
@@ -879,6 +916,14 @@ def main() -> int:
             base_prompt = PROMPT.format(
                 window_start=float(task["start_sec"]), window_end=float(task["end_sec"]),
                 fps=args.fps, actor_id=int(task["actor_id"]), techniques=techniques,
+                anatomical_sides=", ".join(schema["anatomical_sides"]),
+                effector_limbs=", ".join(schema["effector_limbs"]),
+                stance_classes=", ".join(schema["stance_classes"]),
+                stance_roles=", ".join(schema["stance_roles"]),
+                target_zones=", ".join(schema["target_zones"]),
+                outcomes=", ".join(schema["outcomes"]),
+                contact_surfaces=", ".join(schema["contact_surfaces"]),
+                visibility_levels=", ".join(schema["visibility_levels"]),
             )
             source = task.get("source")
             if isinstance(source, dict):
@@ -915,7 +960,12 @@ def main() -> int:
                 inputs = {key: value.to(model.device) if hasattr(value, "to") else value for key, value in inputs.items()}
                 model_calls += 1
                 with torch.inference_mode():
-                    generated = model.generate(**inputs, max_new_tokens=args.max_new_tokens, do_sample=False)
+                    generated = model.generate(
+                        **inputs,
+                        max_new_tokens=args.max_new_tokens,
+                        do_sample=False,
+                        repetition_penalty=1.05,
+                    )
                 trimmed = generated[:, inputs["input_ids"].shape[1]:]
                 raw = processor.batch_decode(trimmed, skip_special_tokens=True)[0]
                 try:

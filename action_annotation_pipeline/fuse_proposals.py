@@ -56,16 +56,20 @@ def _compatible(left: dict[str, Any], right: dict[str, Any], iou_threshold: floa
     left_group, right_group = _limb_group(left), _limb_group(right)
     if left_group != "unknown" and right_group != "unknown" and left_group != right_group:
         return False
+    left_branch, right_branch = str(left.get("proposal_branch", "")), str(right.get("proposal_branch", ""))
+    qwen_branches = {"qwen_actions", "qwen3_vl"}
     left_pose_effector, right_pose_effector = left.get("pose_effector_id"), right.get("pose_effector_id")
-    if left_pose_effector and right_pose_effector and left_pose_effector != right_pose_effector:
+    if (
+        not (left_branch in qwen_branches and right_branch in qwen_branches)
+        and left_pose_effector and right_pose_effector
+        and left_pose_effector != right_pose_effector
+    ):
         return False
     if left.get("proposal_branch") in LEARNED_BRANCHES and right.get("proposal_branch") in LEARNED_BRANCHES:
         left_effector, right_effector = str(left.get("effector_id", "unknown")), str(right.get("effector_id", "unknown"))
         if left_effector not in UNKNOWN and right_effector not in UNKNOWN and left_effector != right_effector:
             return False
     peak_difference = abs(float(left.get("peak_sec", 0)) - float(right.get("peak_sec", 0)))
-    left_branch, right_branch = str(left.get("proposal_branch", "")), str(right.get("proposal_branch", ""))
-    qwen_branches = {"qwen_actions", "qwen3_vl"}
     if left_branch in qwen_branches and right_branch in qwen_branches:
         # Multiple events returned by one VLM task are an intentional
         # combination. Across overlapping scan tasks, only nearly identical
@@ -233,6 +237,19 @@ def fuse(branch_rows: list[dict[str, Any]], schema: dict[str, Any], iou_threshol
         fused["technique_candidates"] = technique_candidates
         field_confidence["technique"] = round(technique_confidence, 6)
         field_confidence["action_family"] = round(technique_confidence, 6)
+        # Target/contact semantics come from image/video classifiers. Pose
+        # actionness is useful for timing and limb motion but can otherwise
+        # outvote the actual visible target with several nearby motion peaks.
+        visual_rows = [
+            row for row in cluster
+            if row.get("proposal_branch") in LEARNED_BRANCHES
+            and row.get("technique") not in UNKNOWN
+        ]
+        for key in ("effector_limb", "stance_role", "target_zone", "outcome", "contact_surface", "visibility"):
+            value, confidence = _vote(visual_rows, key)
+            if value not in UNKNOWN:
+                fused[key] = value
+                field_confidence[key] = round(confidence, 6)
         side, side_confidence = _select_side(cluster)
         fused["anatomical_side"] = side
         fused["side"] = side

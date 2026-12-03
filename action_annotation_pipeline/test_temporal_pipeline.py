@@ -24,7 +24,7 @@ from propose_actions import main as propose_actions_main  # noqa: E402
 from propose_actions import generate_proposals  # noqa: E402
 from validate_events import validate  # noqa: E402
 from fuse_proposals import fuse  # noqa: E402
-from vlm_qwen import _boxes_for_time, normalize_events, validate_vlm_payload  # noqa: E402
+from vlm_qwen import _boxes_for_time, build_scan_tasks, normalize_events, sample_tasks_evenly, validate_vlm_payload  # noqa: E402
 from review import _select_proposal_path  # noqa: E402
 from certify import certify  # noqa: E402
 from evaluate import evaluate as evaluate_project  # noqa: E402
@@ -136,6 +136,37 @@ class TemporalPipelineTests(unittest.TestCase):
         }
         boxes = _boxes_for_time(tracks, {"fighters": []}, 1.0, 10.0)
         self.assertEqual(set(boxes), {0, 1})
+
+    def test_qwen_collapses_identical_boundary_windows_and_samples_timeline(self) -> None:
+        rows = [
+            {"event_id": f"edge_{index}", "actor_id": 0, "peak_sec": peak, "proposal_confidence": 0.8}
+            for index, peak in enumerate((0.05, 0.20, 0.35))
+        ]
+        tasks = build_scan_tasks(rows, 10.0, 2, 3.0, 1.5, "candidates")
+        self.assertEqual(len(tasks), 1)
+        sampled = sample_tasks_evenly([{"index": index} for index in range(20)], 5)
+        self.assertEqual([item["index"] for item in sampled], [0, 4, 9, 14, 19])
+
+    def test_qwen_duplicate_ignores_source_pose_effector_and_visual_target_wins(self) -> None:
+        schema = json.loads((PIPELINE_ROOT / "classes.json").read_text(encoding="utf-8"))
+        qwen = [{
+            "event_id": f"qwen_{index}", "event_type": "action", "actor_id": 0, "target_id": 1,
+            "start_sec": 1.0, "peak_sec": 1.3, "end_sec": 1.6, "technique": "jab",
+            "anatomical_side": "left", "effector_limb": "hand", "effector_id": "left_hand",
+            "pose_effector_id": pose_effector, "stance_at_start": "orthodox", "stance_role": "lead",
+            "target_zone": "head", "outcome": "attempted", "contact_surface": "fist",
+            "visibility": "visible", "proposal_confidence": 0.8, "attribute_confidence": 0.8,
+            "proposal_branch": "qwen_actions", "provenance": {"task_id": f"task_{index}"},
+        } for index, pose_effector in enumerate(("left_hand", "right_leg"))]
+        pose = {
+            **qwen[0], "event_id": "pose", "technique": "unknown_action",
+            "proposal_branch": "pose_attributes", "target_zone": "general_leg",
+            "proposal_confidence": 0.99, "provenance": {"task_id": ""},
+        }
+        fused = fuse([*qwen, pose], schema)
+        classified = [row for row in fused if row["technique"] == "jab"]
+        self.assertEqual(len(classified), 1)
+        self.assertEqual(classified[0]["target_zone"], "head")
 
     def test_qwen_repairs_safe_schema_aliases_and_missing_categories(self) -> None:
         schema = json.loads((PIPELINE_ROOT / "classes.json").read_text(encoding="utf-8"))
