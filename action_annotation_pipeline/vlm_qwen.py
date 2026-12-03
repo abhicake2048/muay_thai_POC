@@ -63,6 +63,128 @@ TECHNIQUE_ALIASES = {
 }
 
 
+CATEGORICAL_DEFAULTS = {
+    "anatomical_side": "unknown",
+    "stance_at_start": "unknown",
+    "stance_role": "unknown",
+    "target_zone": "unknown",
+    "outcome": "uncertain",
+    "visibility": "unknown",
+}
+
+CATEGORICAL_ALIASES = {
+    "anatomical_side": {
+        "l": "left", "left_side": "left", "left_hand": "left", "left_leg": "left",
+        "r": "right", "right_side": "right", "right_hand": "right", "right_leg": "right",
+        "both": "bilateral", "both_sides": "bilateral", "none": "not_applicable",
+    },
+    "effector_limb": {
+        "arm": "hand", "fist": "hand", "punching_hand": "hand",
+        "arms": "both_arms", "both_arms/hands": "both_arms", "both_hands": "both_arms",
+        "shin": "leg", "body": "whole_body", "none": "not_applicable",
+    },
+    "stance_at_start": {
+        "neutral": "square", "squared": "square", "switching": "transitioning",
+        "unclear": "unknown", "none": "unknown",
+    },
+    "stance_role": {
+        "front": "lead", "front_side": "lead", "back": "rear", "back_side": "rear",
+        "both": "bilateral", "none": "not_applicable",
+    },
+    "target_zone": {
+        "face": "head", "chin": "head", "neck": "head",
+        "torso": "body", "chest": "body", "abdomen": "body", "midsection": "body", "ribs": "body",
+        "leg": "general_leg", "thigh": "general_leg", "calf": "general_leg",
+        "front_leg": "lead_leg", "back_leg": "rear_leg", "none": "not_applicable",
+    },
+    "outcome": {
+        "attempt": "attempted", "thrown": "attempted",
+        "landed": "clean_contact", "hit": "clean_contact", "contact": "clean_contact",
+        "glancing": "partial_contact", "deflected": "blocked", "guarded": "blocked",
+        "captured": "caught", "evaded": "dodged", "avoided": "dodged",
+        "whiffed": "missed", "unclear": "uncertain", "unknown": "uncertain",
+        "none": "not_applicable",
+    },
+    "contact_surface": {
+        "hand": "fist", "knuckle": "fist", "knuckles": "fist", "arm": "forearm",
+        "leg": "shin", "none": "not_applicable",
+    },
+    "visibility": {
+        "clear": "visible", "fully_visible": "visible", "partial": "partially_occluded",
+        "occluded": "partially_occluded", "mostly_occluded": "heavily_occluded",
+        "hidden": "heavily_occluded", "unclear": "unknown",
+    },
+}
+
+
+def _label_token(value: Any) -> str:
+    token = str(value or "").strip().lower().replace("-", "_").replace(" ", "_")
+    while "__" in token:
+        token = token.replace("__", "_")
+    return token
+
+
+def repair_vlm_payload(payload: dict[str, Any], schema: dict[str, Any] | None) -> list[str]:
+    """Canonicalize safe Qwen aliases/defaults while preserving the raw response for audit."""
+    repairs: list[str] = []
+    events = payload.get("events")
+    if isinstance(events, dict):
+        payload["events"] = [events]
+        events = payload["events"]
+        repairs.append("events:object_to_array")
+    if not isinstance(events, list) or not schema:
+        return repairs
+
+    categorical = {
+        "anatomical_side": "anatomical_sides",
+        "effector_limb": "effector_limbs",
+        "stance_at_start": "stance_classes",
+        "stance_role": "stance_roles",
+        "target_zone": "target_zones",
+        "outcome": "outcomes",
+        "contact_surface": "contact_surfaces",
+        "visibility": "visibility_levels",
+    }
+    for index, event in enumerate(events):
+        if not isinstance(event, dict):
+            continue
+        technique = _normalize_technique(event.get("technique"))
+        family = technique_family(schema, technique) or ""
+        defaults = {
+            **CATEGORICAL_DEFAULTS,
+            "effector_limb": DEFAULT_LIMB.get(family, "unknown"),
+            "contact_surface": DEFAULT_SURFACE.get(family, "unknown"),
+        }
+        for field, schema_field in categorical.items():
+            allowed = set(schema.get(schema_field, []))
+            original = event.get(field)
+            token = _label_token(original)
+            normalized = CATEGORICAL_ALIASES.get(field, {}).get(token, token)
+            if normalized not in allowed:
+                normalized = str(defaults.get(field, "unknown"))
+            if normalized != original:
+                event[field] = normalized
+                repairs.append(f"events[{index}].{field}:{original!r}->{normalized!r}")
+
+        candidates = event.get("technique_candidates")
+        if not isinstance(candidates, list) or not candidates:
+            confidence = max(0.0, min(1.0, float(event.get("confidence", 0.0))))
+            event["technique_candidates"] = [{"technique": technique, "confidence": confidence}]
+            repairs.append(f"events[{index}].technique_candidates:defaulted")
+        else:
+            for candidate_index, candidate in enumerate(candidates):
+                if not isinstance(candidate, dict):
+                    continue
+                original = candidate.get("technique")
+                normalized = _normalize_technique(original)
+                if normalized != original:
+                    candidate["technique"] = normalized
+                    repairs.append(
+                        f"events[{index}].technique_candidates[{candidate_index}]:{original!r}->{normalized!r}"
+                    )
+    return repairs
+
+
 def _json_object(text: str) -> dict[str, Any]:
     decoder = json.JSONDecoder()
     errors: list[str] = []
@@ -130,6 +252,7 @@ def validate_vlm_payload(
     schema: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Validate the semantic VLM contract, not merely JSON syntax."""
+    repair_vlm_payload(payload, schema)
     events = payload.get("events")
     if not isinstance(events, list):
         raise ValueError("events must be an array")
@@ -233,22 +356,22 @@ def _boxes_for_time(
 ) -> dict[int, list[float]]:
     frame_index = int(round(timestamp * video_fps))
     result: dict[int, list[float]] = {}
-    detections: list[dict[str, Any]] = []
+    # Fill each canonical fighter independently. Previously, finding only the
+    # opponent on the exact frame stopped the search and left the actor crop
+    # black even when that actor had a nearby detection.
     for radius in range(0, 7):
         candidate_frames = [frame_index] if radius == 0 else [frame_index - radius, frame_index + radius]
         for candidate_frame in candidate_frames:
-            if tracks_by_frame.get(candidate_frame):
-                detections = tracks_by_frame[candidate_frame]
-                break
-        if detections:
+            candidate_time = max(0.0, candidate_frame / video_fps)
+            for detection in tracks_by_frame.get(candidate_frame, []):
+                fighter_value = detection.get("fighter_id")
+                fighter = int(fighter_value) if fighter_value is not None else canonical_fighter_for_track(
+                    fighter_map, int(detection["track_id"]), candidate_time
+                )
+                if fighter is not None and int(fighter) not in result:
+                    result[int(fighter)] = list(detection["bbox_xyxy"])
+        if 0 in result and 1 in result:
             break
-    for detection in detections:
-        fighter_value = detection.get("fighter_id")
-        fighter = int(fighter_value) if fighter_value is not None else canonical_fighter_for_track(
-            fighter_map, int(detection["track_id"]), timestamp
-        )
-        if fighter is not None:
-            result[int(fighter)] = list(detection["bbox_xyxy"])
     return result
 
 
@@ -301,8 +424,8 @@ def _composite_frames(
             composite[252:] = np.concatenate([
                 # A missing actor remains a black crop at its original
                 # timestamp. Dropping the whole frame would compress time and
-                # make model offsets disagree with proxy frames. The window is
-                # still rejected below when crop coverage is insufficient.
+                # make model offsets disagree with proxy frames. The complete
+                # scene above remains usable and the task records a warning.
                 _letterbox(_crop(frame, boxes.get(actor_id)), 224, 196),
                 _letterbox(_crop(frame, boxes.get(opponent_id)), 224, 196),
             ], axis=1)
@@ -677,6 +800,7 @@ def main() -> int:
         failures = 0
         parse_failures = 0
         crop_failures = 0
+        crop_fallbacks = 0
         valid_zero_event_tasks = 0
         model_calls = 0
         resumed_tasks = 0
@@ -745,13 +869,9 @@ def main() -> int:
                 write_json(raw_path, record)
                 continue
             if float(crop_stats["actor_crop_coverage"]) < args.minimum_actor_crop_coverage:
-                record["error"] = "insufficient_actor_crop_coverage"
-                assessment.update({"status": "failed", "error": record["error"], "contains_action": None})
-                assessments.append(assessment)
-                failures += 1
-                crop_failures += 1
-                write_json(raw_path, record)
-                continue
+                crop_fallbacks += 1
+                record["crop_fallback"] = "full_scene_with_partial_actor_crop"
+                assessment["crop_fallback"] = record["crop_fallback"]
             if previews_written < max(0, args.debug_previews):
                 preview = np.concatenate([cv2.cvtColor(image, cv2.COLOR_RGB2BGR) for image in images[:4]], axis=1)
                 cv2.imwrite(str(preview_dir / f"{task['task_id']}.jpg"), preview)
@@ -771,7 +891,13 @@ def main() -> int:
             payload: dict[str, Any] | None = None
             parse_error = ""
             input_errors: list[str] = []
+            if record.get("crop_fallback"):
+                input_errors.append(
+                    "actor crop coverage was below threshold; classified from the timestamp-preserving full scene "
+                    "and available actor crops"
+                )
             prompt_history: list[str] = []
+            schema_repairs: list[str] = []
             mode_used = args.vision_mode
             for attempt in range(2):
                 prompt = base_prompt if attempt == 0 else (
@@ -794,6 +920,7 @@ def main() -> int:
                 raw = processor.batch_decode(trimmed, skip_special_tokens=True)[0]
                 try:
                     payload = _json_object(raw)
+                    schema_repairs = repair_vlm_payload(payload, schema)
                     validate_vlm_payload(
                         payload,
                         float(task["end_sec"]) - float(task["start_sec"]),
@@ -810,6 +937,7 @@ def main() -> int:
                 "raw_output": raw,
                 "prompt_history": prompt_history,
                 "parse_error": parse_error,
+                "schema_repairs": schema_repairs,
                 "input_warnings": input_errors,
                 "vision_mode": mode_used,
                 "parsed": payload,
@@ -851,6 +979,7 @@ def main() -> int:
             "failures": failures,
             "parse_failures": parse_failures,
             "insufficient_actor_crop_tasks": crop_failures,
+            "low_actor_crop_fallback_tasks": crop_fallbacks,
             "valid_zero_event_tasks": valid_zero_event_tasks,
             "action_windows": sum(item.get("status") == "action" for item in assessments),
             "no_action_windows": sum(item.get("status") == "no_action" for item in assessments),

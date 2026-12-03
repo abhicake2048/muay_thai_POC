@@ -24,7 +24,8 @@ from propose_actions import main as propose_actions_main  # noqa: E402
 from propose_actions import generate_proposals  # noqa: E402
 from validate_events import validate  # noqa: E402
 from fuse_proposals import fuse  # noqa: E402
-from vlm_qwen import normalize_events, validate_vlm_payload  # noqa: E402
+from vlm_qwen import _boxes_for_time, normalize_events, validate_vlm_payload  # noqa: E402
+from review import _select_proposal_path  # noqa: E402
 from certify import certify  # noqa: E402
 from evaluate import evaluate as evaluate_project  # noqa: E402
 
@@ -127,6 +128,48 @@ class TemporalPipelineTests(unittest.TestCase):
         data, manifest, mapping = self.make_motion_data(global_translation=True)
         proposals, _ = generate_proposals(data, manifest, mapping)
         self.assertEqual(proposals, [])
+
+    def test_qwen_box_lookup_fills_each_fighter_from_nearby_frames(self) -> None:
+        tracks = {
+            10: [{"track_id": 11, "fighter_id": 1, "bbox_xyxy": [300, 20, 500, 400]}],
+            11: [{"track_id": 10, "fighter_id": 0, "bbox_xyxy": [40, 20, 240, 400]}],
+        }
+        boxes = _boxes_for_time(tracks, {"fighters": []}, 1.0, 10.0)
+        self.assertEqual(set(boxes), {0, 1})
+
+    def test_qwen_repairs_safe_schema_aliases_and_missing_categories(self) -> None:
+        schema = json.loads((PIPELINE_ROOT / "classes.json").read_text(encoding="utf-8"))
+        payload = {
+            "contains_action": True,
+            "window_summary": "The actor lands a visible straight punch to the face.",
+            "events": {
+                "start_offset_sec": 0.2, "peak_offset_sec": 0.4, "end_offset_sec": 0.7,
+                "technique": "cross", "confidence": 0.8,
+                "anatomical_side": "R", "effector_limb": "arm",
+                "target_zone": "face", "outcome": "hit", "contact_surface": "knuckles",
+                "visibility": "clear", "uncertainty_flags": [],
+                "classification_reason": "The right arm extends straight toward the face.",
+                "boundary_reason": "Extension onset through retraction.",
+                "visual_evidence": ["right arm extends"],
+            },
+            "no_action_confidence": 0.0, "no_action_reason": "",
+        }
+        validate_vlm_payload(payload, 2.0, set(schema["trainable_event_classes"]), schema)
+        event = payload["events"][0]
+        self.assertEqual(event["anatomical_side"], "right")
+        self.assertEqual(event["effector_limb"], "hand")
+        self.assertEqual(event["target_zone"], "head")
+        self.assertEqual(event["outcome"], "clean_contact")
+        self.assertEqual(event["stance_at_start"], "unknown")
+        self.assertEqual(event["technique_candidates"][0]["technique"], "cross")
+
+    def test_review_prefers_named_actions_and_keeps_unresolved_separate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            project = Path(temporary)
+            (project / "proposals").mkdir()
+            write_jsonl(project / "proposals" / "fused_proposals.jsonl", [{"technique": "unknown_action"}])
+            write_jsonl(project / "proposals" / "classified_actions.jsonl", [{"technique": "jab"}])
+            self.assertEqual(_select_proposal_path(project).name, "classified_actions.jsonl")
 
     def test_short_pose_gap_is_interpolated(self) -> None:
         data, _, mapping = self.make_motion_data()

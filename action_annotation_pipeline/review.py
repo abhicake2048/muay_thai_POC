@@ -133,16 +133,29 @@ def _review_input_fingerprint(paths: list[Path]) -> str:
     return digest.hexdigest()
 
 
+def _select_proposal_path(project: Path) -> Path:
+    """Prefer named classifier output; unresolved motion remains a separate QA queue."""
+    for relative in (
+        "proposals/classified_actions.jsonl",
+        "proposals/fused_proposals.jsonl",
+        "proposals/action_proposals.jsonl",
+    ):
+        candidate = project / relative
+        if candidate.is_file() and candidate.stat().st_size:
+            return candidate
+    return project / "proposals" / "classified_actions.jsonl"
+
+
 def main() -> int:
     args = parse_args()
     try:
         project = args.project.expanduser().resolve()
         manifest = load_manifest(project)
         schema = read_json(project / "annotations" / "classes.json")
-        proposal_path = project / "proposals" / "fused_proposals.jsonl"
-        if not proposal_path.is_file() or not proposal_path.stat().st_size:
-            proposal_path = project / "proposals" / "action_proposals.jsonl"
+        proposal_path = _select_proposal_path(project)
         proposals = read_jsonl(proposal_path) if proposal_path.is_file() and proposal_path.stat().st_size else []
+        unresolved_path = project / "proposals" / "unresolved_motion.jsonl"
+        unresolved = read_jsonl(unresolved_path) if unresolved_path.is_file() and unresolved_path.stat().st_size else []
         assessments_path = project / "proposals" / "branches" / "qwen_window_assessments.jsonl"
         assessments = read_jsonl(assessments_path) if assessments_path.is_file() and assessments_path.stat().st_size else []
         # Refresh the dependency-free reviewer for existing projects as the
@@ -155,6 +168,9 @@ def main() -> int:
             "proposal_count": len(proposals), "fiftyone_dataset": f"mtdata_{manifest['project_id']}",
             "qwen_window_assessments": str(assessments_path) if assessments_path.is_file() else None,
             "qwen_window_assessment_count": len(assessments),
+            "unresolved_motion": str(unresolved_path) if unresolved_path.is_file() else None,
+            "unresolved_motion_count": len(unresolved),
+            "unresolved_motion_is_training_ground_truth": False,
             "cvat_label_contract": str(project / "review" / "cvat_label_contract.json"),
             "human_verification_required": True,
         }
