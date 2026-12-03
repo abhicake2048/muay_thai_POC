@@ -24,7 +24,14 @@ from propose_actions import main as propose_actions_main  # noqa: E402
 from propose_actions import generate_proposals  # noqa: E402
 from validate_events import validate  # noqa: E402
 from fuse_proposals import fuse  # noqa: E402
-from vlm_qwen import _boxes_for_time, build_scan_tasks, normalize_events, sample_tasks_evenly, validate_vlm_payload  # noqa: E402
+from vlm_qwen import (  # noqa: E402
+    _boxes_for_time,
+    build_scan_tasks,
+    normalize_events,
+    repair_event_boundaries,
+    sample_tasks_evenly,
+    validate_vlm_payload,
+)
 from review import _select_proposal_path  # noqa: E402
 from certify import certify  # noqa: E402
 from evaluate import evaluate as evaluate_project  # noqa: E402
@@ -193,6 +200,21 @@ class TemporalPipelineTests(unittest.TestCase):
         self.assertEqual(event["outcome"], "clean_contact")
         self.assertEqual(event["stance_at_start"], "unknown")
         self.assertEqual(event["technique_candidates"][0]["technique"], "cross")
+
+    def test_qwen_repairs_only_unmistakable_absolute_window_times(self) -> None:
+        payload = {"events": [{
+            "start_offset_sec": 18.4, "peak_offset_sec": 18.7, "end_offset_sec": 19.0,
+        }]}
+        repairs = repair_event_boundaries(payload, {"start_sec": 18.2, "end_sec": 21.2})
+        self.assertEqual(repairs, ["events[0].boundaries:absolute_to_relative"])
+        self.assertAlmostEqual(payload["events"][0]["start_offset_sec"], 0.2)
+        relative = {"events": [{
+            "start_offset_sec": 0.2, "peak_offset_sec": 0.5, "end_offset_sec": 0.8,
+        }]}
+        self.assertEqual(
+            repair_event_boundaries(relative, {"start_sec": 18.2, "end_sec": 21.2}),
+            [],
+        )
 
     def test_review_prefers_named_actions_and_keeps_unresolved_separate(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

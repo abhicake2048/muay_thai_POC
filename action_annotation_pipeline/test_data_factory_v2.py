@@ -16,13 +16,13 @@ from common import read_json, write_json, write_jsonl  # noqa: E402
 from action_signals import action_components, fighter_map_coverage  # noqa: E402
 from extract_tracks import _was_automatic_map  # noqa: E402
 from fighter_identity import stitch_fighter_tracks  # noqa: E402
-from fuse_proposals import fuse  # noqa: E402
+from fuse_proposals import collapse_exact_classified_conflicts, fuse  # noqa: E402
 from schema import canonicalize_event, display_label  # noqa: E402
 from state import StageState, stage_signature  # noqa: E402
 from validate_events import validate  # noqa: E402
 from benchmark_trackers import score_tracker  # noqa: E402
 from action_diagnostics import _assessment_coverage  # noqa: E402
-from vlm_qwen import _composite_frames, _content_fingerprint, _json_object, _task_fingerprint, build_scan_tasks, load_resumable_task, normalize_events, validate_vlm_payload  # noqa: E402
+from vlm_qwen import _composite_frames, _content_fingerprint, _json_object, _task_fingerprint, build_scan_tasks, load_resumable_task, normalize_events, repair_event_boundaries, validate_vlm_payload  # noqa: E402
 from extract_videomae_features import pool_video_tokens, slice_stream_features  # noqa: E402
 from training_contracts import validate_tridet_payload  # noqa: E402
 from review import fiftyone_detections_to_events  # noqa: E402
@@ -184,6 +184,29 @@ class DataFactoryV2Tests(unittest.TestCase):
         true_pair = np.asarray([0, 0, 0.9, 2.5, 0.8, 0.8, 2.4, 0.9, 0, 0], dtype=np.float32)
         self.assertEqual(len(action_components(true_pair, 2.0, 0.75, 2)), 2)
 
+    def test_exact_interval_label_conflicts_are_collapsed_for_review(self) -> None:
+        base = {
+            "actor_id": 0,
+            "event_type": "action",
+            "start_sec": 1.0,
+            "peak_sec": 1.2,
+            "end_sec": 1.5,
+            "action_start_sec": 1.0,
+            "action_end_sec": 1.5,
+            "pose_effector_id": "left_leg",
+            "proposal_confidence": 0.9,
+            "field_confidence": {"technique": 0.9},
+            "uncertainty_flags": [],
+        }
+        kick = {**base, "event_id": "kick", "technique": "roundhouse_kick", "effector_limb": "leg"}
+        punch = {**base, "event_id": "punch", "technique": "other_punch", "effector_limb": "hand"}
+        collapsed, conflicts = collapse_exact_classified_conflicts([punch, kick])
+        self.assertEqual(len(collapsed), 1)
+        self.assertEqual(collapsed[0]["technique"], "roundhouse_kick")
+        self.assertIn("duplicate_label_conflict_review", collapsed[0]["uncertainty_flags"])
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(conflicts[0]["kept_event_id"], "kick")
+
     def test_fighter_identity_stitches_raw_id_fragments_and_ignores_bystander(self) -> None:
         records = []
         for frame in range(6):
@@ -214,6 +237,42 @@ class DataFactoryV2Tests(unittest.TestCase):
         self.assertEqual([event["technique"] for event in events], ["jab", "cross"])
         self.assertEqual(events[1]["peak_sec"], 11.0)
 
+    def test_vlm_boundaries_replace_inherited_pose_boundaries(self) -> None:
+        payload = {"events": [{
+            "start_offset_sec": 0.5,
+            "peak_offset_sec": 0.7,
+            "end_offset_sec": 0.9,
+            "technique": "jab",
+            "confidence": 0.9,
+            "anatomical_side": "left",
+            "effector_limb": "hand",
+        }]}
+        task = {
+            "task_id": "candidate_1",
+            "kind": "candidate",
+            "actor_id": 0,
+            "start_sec": 10.0,
+            "end_sec": 13.0,
+            "source": {
+                "event_id": "pose_1",
+                "start_sec": 11.8,
+                "peak_sec": 12.0,
+                "end_sec": 12.2,
+                "action_start_sec": 11.8,
+                "action_end_sec": 12.2,
+                "context_start_sec": 11.45,
+                "context_end_sec": 12.65,
+            },
+        }
+        event = normalize_events(payload, task, {"video_id": "test", "proxy_video": {"fps": 30.0}}, self.schema)[0]
+        self.assertEqual(event["start_sec"], 10.5)
+        self.assertEqual(event["action_start_sec"], 10.5)
+        self.assertEqual(event["peak_sec"], 10.7)
+        self.assertEqual(event["end_sec"], 10.9)
+        self.assertEqual(event["action_end_sec"], 10.9)
+        self.assertEqual(event["context_start_sec"], 10.15)
+        self.assertEqual(event["context_end_sec"], 11.35)
+
     def test_vlm_zero_event_and_malformed_json_handling(self) -> None:
         task = {"task_id": "dense_1", "kind": "dense", "actor_id": 0, "start_sec": 0.0, "end_sec": 3.0, "source": None}
         self.assertEqual(normalize_events({"events": []}, task, {"video_id": "test"}, self.schema), [])
@@ -221,6 +280,33 @@ class DataFactoryV2Tests(unittest.TestCase):
             _json_object("not JSON")
         with self.assertRaises(ValueError):
             _json_object('{"events":"jab"}')
+
+    def test_boundary_repair_drops_only_degenerate_combination_member(self) -> None:
+        valid = {
+            "start_offset_sec": 0.2,
+            "peak_offset_sec": 0.4,
+            "end_offset_sec": 0.7,
+            "technique": "jab",
+        }
+        degenerate = {
+            "start_offset_sec": 1.0,
+            "peak_offset_sec": 1.0,
+            "end_offset_sec": 1.0,
+            "technique": "cross",
+        }
+        payload = {
+            "contains_action": True,
+            "events": [valid, degenerate],
+            "no_action_confidence": 0.0,
+            "no_action_reason": "",
+        }
+        repairs = repair_event_boundaries(
+            payload,
+            {"start_sec": 10.0, "end_sec": 13.0},
+        )
+        self.assertEqual(payload["events"], [valid])
+        self.assertTrue(payload["contains_action"])
+        self.assertIn("events[1].dropped:duration_below_0.03", repairs)
 
     def test_vlm_contract_requires_explicit_explained_action_or_no_action(self) -> None:
         action = {
