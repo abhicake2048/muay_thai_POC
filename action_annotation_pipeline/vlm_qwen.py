@@ -400,6 +400,7 @@ def _composite_frames(
     tracks_by_frame: dict[int, list[dict[str, Any]]],
     fighter_map: dict[str, Any],
     maximum: int = 24,
+    frame_size: int = 448,
 ) -> tuple[list[np.ndarray], dict[str, Any]]:
     capture = cv2.VideoCapture(str(video))
     if not capture.isOpened():
@@ -434,18 +435,23 @@ def _composite_frames(
             opponent_id = 1 - actor_id if actor_id in (0, 1) else -1
             if opponent_id in boxes:
                 opponent_box_frames += 1
-            composite = np.zeros((448, 448, 3), dtype=np.uint8)
-            composite[:252] = _letterbox(scene, 448, 252)
-            composite[252:] = np.concatenate([
+            scene_height = round(frame_size * 9 / 16)
+            crop_height = frame_size - scene_height
+            half_width = frame_size // 2
+            composite = np.zeros((frame_size, frame_size, 3), dtype=np.uint8)
+            composite[:scene_height] = _letterbox(scene, frame_size, scene_height)
+            composite[scene_height:] = np.concatenate([
                 # A missing actor remains a black crop at its original
                 # timestamp. Dropping the whole frame would compress time and
                 # make model offsets disagree with proxy frames. The complete
                 # scene above remains usable and the task records a warning.
-                _letterbox(_crop(frame, boxes.get(actor_id)), 224, 196),
-                _letterbox(_crop(frame, boxes.get(opponent_id)), 224, 196),
+                _letterbox(_crop(frame, boxes.get(actor_id)), half_width, crop_height),
+                _letterbox(_crop(frame, boxes.get(opponent_id)), frame_size - half_width, crop_height),
             ], axis=1)
-            cv2.putText(composite, f"ACTOR {actor_id}", (8, 276), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (60, 210, 150), 2)
-            cv2.putText(composite, "OPPONENT", (232, 276), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (60, 150, 250), 2)
+            label_y = min(frame_size - 8, scene_height + max(24, round(frame_size * 0.054)))
+            label_scale = max(0.55, frame_size / 814)
+            cv2.putText(composite, f"ACTOR {actor_id}", (8, label_y), cv2.FONT_HERSHEY_SIMPLEX, label_scale, (60, 210, 150), 2)
+            cv2.putText(composite, "OPPONENT", (half_width + 8, label_y), cv2.FONT_HERSHEY_SIMPLEX, label_scale, (60, 150, 250), 2)
             frames.append(cv2.cvtColor(composite, cv2.COLOR_BGR2RGB))
     finally:
         capture.release()
@@ -458,6 +464,7 @@ def _composite_frames(
         "opponent_box_frames": opponent_box_frames,
         "actor_crop_coverage": round(actor_box_frames / denominator, 6),
         "opponent_crop_coverage": round(opponent_box_frames / denominator, 6),
+        "composite_frame_size": frame_size,
     }
 
 
@@ -691,6 +698,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--window-seconds", type=float, default=3.0)
     parser.add_argument("--hop-seconds", type=float, default=1.5)
     parser.add_argument("--fps", type=float, default=8.0)
+    parser.add_argument("--frame-size", type=int, default=672, help="Square composite resolution; must be divisible by 16")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--sample-tasks", type=int, default=0, help="Evenly sample tasks across the timeline for a pilot")
     parser.add_argument("--device", default="cuda:0")
@@ -762,6 +770,8 @@ def main() -> int:
             raise PipelineError(f"Local Qwen model directory not found: {model_path}")
         if args.window_seconds <= 0 or args.hop_seconds <= 0 or args.fps <= 0 or args.max_new_tokens <= 0:
             raise PipelineError("window, hop, FPS and max-new-tokens must be positive")
+        if args.frame_size < 448 or args.frame_size % 16:
+            raise PipelineError("--frame-size must be at least 448 and divisible by 16")
         if not 0.0 <= args.minimum_actor_crop_coverage <= 1.0:
             raise PipelineError("--minimum-actor-crop-coverage must be between 0 and 1")
         source_path = args.input.expanduser().resolve() if args.input else project / "proposals" / "branches" / "pose_attributes.jsonl"
@@ -805,6 +815,7 @@ def main() -> int:
                 "system_prompt": SYSTEM_PROMPT,
                 "model": str(model_path),
                 "fps": args.fps,
+                "frame_size": args.frame_size,
                 "minimum_actor_crop_coverage": args.minimum_actor_crop_coverage,
                 "vision_mode": args.vision_mode,
                 "max_new_tokens": args.max_new_tokens,
@@ -814,12 +825,12 @@ def main() -> int:
 
         processor = AutoProcessor.from_pretrained(model_path, local_files_only=True, trust_remote_code=True)
         if hasattr(processor, "image_processor"):
-            processor.image_processor.max_pixels = 448 * 448
+            processor.image_processor.max_pixels = args.frame_size * args.frame_size
         model = AutoModelForImageTextToText.from_pretrained(
             model_path,
             local_files_only=True,
             trust_remote_code=True,
-            torch_dtype=torch.bfloat16 if args.device.startswith("cuda") else torch.float32,
+            dtype="auto" if args.device.startswith("cuda") else torch.float32,
             device_map="auto" if args.device.startswith("cuda") else None,
             attn_implementation="sdpa",
         ).eval()
@@ -887,6 +898,7 @@ def main() -> int:
             images, crop_stats = _composite_frames(
                 video, float(task["start_sec"]), float(task["end_sec"]), args.fps,
                 int(task["actor_id"]), video_fps, tracks_by_frame, fighter_map,
+                frame_size=args.frame_size,
             )
             record: dict[str, Any] = {
                 "task": {key: value for key, value in task.items() if key != "source"},
@@ -1044,6 +1056,7 @@ def main() -> int:
             "run_fingerprint": run_fingerprint,
             "local_only": True,
             "max_new_tokens": args.max_new_tokens,
+            "frame_size": args.frame_size,
             "window_assessments": str(assessments_output),
         }
         write_json(raw_dir / "summary.json", summary)
